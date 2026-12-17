@@ -1,13 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-Corporate EDMS & Governance Prototype — PT Bukit Asam (Persero) Tbk
+Corporate EDMS & Governance Prototype v2 — PT Bukit Asam (Persero) Tbk
 Berbasis Template_Capstone_Document_Control_Filing_PTBA.xlsx
-Acuan: ISO 9001:7.5, ISO 14001/45001/50001, ISO 30301, ISO/IEC 27001:2022,
+Fitur v2:
+  - Registrasi Dokumen Terkendali Baru langsung di aplikasi (RBAC + Auto-ID + Auto-Supersede)
+  - Capture Record / Rekaman Terbit Baru langsung di aplikasi (Terhubung JRA + SHA-256 Hash + Immutable)
+  - Tambah Klasifikasi JRA Baru (khusus DC / Approver)
+  - Round-Trip Export & Re-Upload Excel 100% Kompatibel (termasuk Record Register & Audit Trail)
+Acuan: ISO 9001:7.5, ISO 14001/45001/50001, ISO 30301, ISO 15489-1, ISO/IEC 27001:2022,
        ISPS Code, BIA (ISO 22317), UU 43/2009 & PerANRI 6/2021.
 """
 
 import io
 import uuid
+import hashlib
 import datetime
 from pathlib import Path
 
@@ -21,7 +27,7 @@ import streamlit as st
 # PAGE CONFIG & CORPORATE STYLING (PTBA EXECUTIVE NAVY & SLATE TEAL)
 # ==============================================================================
 st.set_page_config(
-    page_title="Corporate EDMS & DIM Hub — PTBA",
+    page_title="Corporate EDMS & DIM Hub v2 — PTBA",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -46,13 +52,13 @@ st.markdown(
     }
     .main-banner h1 {
         margin: 0;
-        font-size: 1.55rem;
+        font-size: 1.52rem;
         font-weight: 700;
         color: #FFFFFF;
     }
     .main-banner p {
         margin: 0.35rem 0 0 0;
-        font-size: 0.92rem;
+        font-size: 0.90rem;
         color: #E2E8F0;
     }
     .kpi-card {
@@ -60,25 +66,25 @@ st.markdown(
         border: 1px solid #D6E0EA;
         border-left: 5px solid #1B365D;
         border-radius: 10px;
-        padding: 0.9rem 1rem;
+        padding: 0.85rem 0.95rem;
         box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
         height: 100%;
     }
     .kpi-label {
-        font-size: 0.76rem;
+        font-size: 0.74rem;
         font-weight: 700;
         color: #475569;
         text-transform: uppercase;
         letter-spacing: 0.03em;
     }
     .kpi-value {
-        font-size: 1.55rem;
+        font-size: 1.48rem;
         font-weight: 800;
         color: #1B365D;
-        margin: 0.25rem 0;
+        margin: 0.22rem 0;
     }
     .kpi-sub {
-        font-size: 0.78rem;
+        font-size: 0.76rem;
         color: #64748B;
     }
     .watermark-box {
@@ -91,7 +97,7 @@ st.markdown(
     }
     .watermark-stamp {
         color: rgba(185, 28, 28, 0.16);
-        font-size: 1.35rem;
+        font-size: 1.30rem;
         font-weight: 800;
         text-align: center;
         letter-spacing: 0.08em;
@@ -131,8 +137,15 @@ ROLE_DEFAULT_USERS = {
     "IT System Administrator": "Raka Wijaya (IT Security Admin)",
 }
 
+FUNGSI_LIST = ["OPS", "HSE", "ENG", "PRT", "CMS", "PROC", "LEG", "FIN", "HR"]
+JENIS_LIST = ["KB", "PR", "IK", "FR", "DW"]
+HIERARKI_LIST = ["Level 1", "Level 2", "Level 3", "Level 4"]
+SKKAD_LIST = ["Biasa / Internal", "Internal", "Terbatas", "Terbatas (Arsip)", "Rahasia", "Sangat Rahasia"]
+STATUS_DOC_LIST = ["Berlaku", "Review", "Draft", "Superseded", "Dicabut"]
+HOLD_LIST = ["Clear", "HOLD - Investigasi", "HOLD - Sengketa", "HOLD - Audit"]
+
 # ==============================================================================
-# HELPER FUNCTIONS: DATE & FORMULA ENGINE (RECOMPUTES EXCEL FORMULAS IN PYTHON)
+# HELPER FUNCTIONS: DATE, HASH, AUTO-ID & FORMULA ENGINE
 # ==============================================================================
 def add_years(d: datetime.date, years: int) -> datetime.date:
     try:
@@ -148,12 +161,115 @@ def parse_excel_date(val):
         return val
     if isinstance(val, str):
         v = val.strip()
-        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y"):
+        for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d %H:%M:%S"):
             try:
                 return datetime.datetime.strptime(v, fmt).date()
             except ValueError:
                 pass
     return None
+
+
+def compute_sha256_short(payload_bytes: bytes) -> str:
+    return hashlib.sha256(payload_bytes).hexdigest()[:16].upper()
+
+
+def suggest_next_doc_id(df_ml: pd.DataFrame, fungsi: str, jenis: str, entitas: str = "BA") -> str:
+    prefix = f"{entitas}-{fungsi}-{jenis}-"
+    max_num = 0
+    for doc_id in df_ml["Doc ID"].astype(str):
+        if doc_id.startswith(prefix):
+            tail = doc_id[len(prefix):]
+            digits = "".join(ch for ch in tail if ch.isdigit())
+            if digits:
+                max_num = max(max_num, int(digits))
+    return f"{prefix}{max_num + 1:03d}"
+
+
+def suggest_next_record_id(df_rec: pd.DataFrame, fungsi: str, year: int, entitas: str = "BA") -> str:
+    prefix = f"{entitas}-{fungsi}-RC-{year}-"
+    max_num = 0
+    if len(df_rec) > 0 and "Record ID" in df_rec.columns:
+        for rec_id in df_rec["Record ID"].astype(str):
+            if rec_id.startswith(prefix):
+                tail = rec_id[len(prefix):]
+                digits = "".join(ch for ch in tail if ch.isdigit())
+                if digits:
+                    max_num = max(max_num, int(digits))
+    return f"{prefix}{max_num + 1:03d}"
+
+
+def init_default_records() -> pd.DataFrame:
+    rows = [
+        {
+            "No": 1,
+            "Record ID": "BA-OPS-RC-2026-026",
+            "Judul / Perihal Rekaman": "Checklist P2H Dump Truck HD785-04 Shift 1 Pit TAL",
+            "Kode Klasifikasi JRA": "BA-REC-HSE-01",
+            "Doc Acuan (Blank Form)": "BA-HSE-FR-003 (Rev.01)",
+            "Fungsi / Owner": "OPS",
+            "Tanggal Terbit / Transaksi": datetime.date(2026, 12, 14),
+            "Site / Lokasi": "Tanjung Enim (TAL) - Pit Barat",
+            "ID Transaksi / Aset": "WO-2026-026 / HD785-04",
+            "Media": "Hybrid (Form Cetak + Scan PDF/A)",
+            "Locator Fisik": "GD-SITE-R02-B14-F01",
+            "EDMS Path": "/BA/OPS/P2H/Records/2026/12",
+            "Status Legal Hold": "HOLD - Investigasi",
+            "Hash Integritas (SHA-256)": "9F4A2B1C8D7E6012",
+            "Captured By": "Supervisor OPS TAL",
+        },
+        {
+            "No": 2,
+            "Record ID": "BA-OPS-RC-2026-027",
+            "Judul / Perihal Rekaman": "Laporan Produksi & Uji Kalori Batu Bara Lot Des-02",
+            "Kode Klasifikasi JRA": "BA-REC-OPS-01",
+            "Doc Acuan (Blank Form)": "BA-OPS-PR-001 (Rev.02)",
+            "Fungsi / Owner": "OPS",
+            "Tanggal Terbit / Transaksi": datetime.date(2026, 12, 15),
+            "Site / Lokasi": "Tanjung Enim (TAL) - ROM Stockpile",
+            "ID Transaksi / Aset": "LOT-2026-12-02",
+            "Media": "Digital (Born-Digital PDF/A)",
+            "Locator Fisik": "GD-OPS-R03-B09-F04",
+            "EDMS Path": "/BA/OPS/Produksi/Records/2026/12",
+            "Status Legal Hold": "Clear",
+            "Hash Integritas (SHA-256)": "4C81E2A773B90D55",
+            "Captured By": "QC Lab & Produksi",
+        },
+        {
+            "No": 3,
+            "Record ID": "BA-PRC-RC-2026-028",
+            "Judul / Perihal Rekaman": "BAST & Dokumen Klaim Kontrak Hauling PT Aruna Logistik Nusantara",
+            "Kode Klasifikasi JRA": "BA-REC-PRC-01",
+            "Doc Acuan (Blank Form)": "Kontrak Induk Jasa Hauling",
+            "Fungsi / Owner": "PROC",
+            "Tanggal Terbit / Transaksi": datetime.date(2026, 11, 28),
+            "Site / Lokasi": "Kantor Pusat / TAL",
+            "ID Transaksi / Aset": "PO-2026-412 / V-001",
+            "Media": "Hybrid (Asli Basah + Scan 300dpi)",
+            "Locator Fisik": "GD-KANTOR-R04-B22-F02",
+            "EDMS Path": "/BA/PROC/Kontrak/Records/2026/11",
+            "Status Legal Hold": "HOLD - Sengketa",
+            "Hash Integritas (SHA-256)": "7E23D4F11A9C08B4",
+            "Captured By": "Procurement Admin",
+        },
+        {
+            "No": 4,
+            "Record ID": "BA-PRT-RC-2026-011",
+            "Judul / Perihal Rekaman": "Berita Acara Audit Internal & Drill Keamanan ISPS Code Kertapati",
+            "Kode Klasifikasi JRA": "BA-REC-PRT-01",
+            "Doc Acuan (Blank Form)": "BA-PRT-PR-005 (Rev.02)",
+            "Fungsi / Owner": "PRT",
+            "Tanggal Terbit / Transaksi": datetime.date(2026, 12, 2),
+            "Site / Lokasi": "Pelabuhan Kertapati (KTP)",
+            "ID Transaksi / Aset": "ISPS-AUD-2026-KTP",
+            "Media": "Digital (e-Sign UU ITE)",
+            "Locator Fisik": "GD-PORT-LOCK-01-F03",
+            "EDMS Path": "/BA/PRT/ISPS/Records/2026/12",
+            "Status Legal Hold": "Clear",
+            "Hash Integritas (SHA-256)": "A190C5E44B7D213F",
+            "Captured By": "Tonny Widjaja (Lead Auditor / CMS)",
+        },
+    ]
+    return pd.DataFrame(rows)
 
 
 def enrich_master_list(df: pd.DataFrame, ref_date: datetime.date) -> pd.DataFrame:
@@ -231,6 +347,54 @@ def enrich_jra(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def enrich_records(df_rec: pd.DataFrame, df_jra: pd.DataFrame) -> pd.DataFrame:
+    df = df_rec.copy()
+    jra_map = {}
+    for _, jr in df_jra.iterrows():
+        jra_map[str(jr["Kode Klasifikasi"]).strip()] = jr
+
+    kat_list, ret_end_list, disp_list, bia_list = [], [], [], []
+    for _, row in df.iterrows():
+        kode_jra = str(row["Kode Klasifikasi JRA"]).strip()
+        jr = jra_map.get(kode_jra)
+        tgl = parse_excel_date(row["Tanggal Terbit / Transaksi"])
+        hold = str(row["Status Legal Hold"]).strip()
+
+        if jr is not None:
+            kat = str(jr["Kategori Arsip"])
+            bia = str(jr["Target BIA (RPO / RTO)"])
+            nasib = str(jr["Nasib Akhir (JRA)"])
+            akt = jr["Retensi Aktif (Thn)"]
+            inakt = jr["Retensi Inaktif (Thn)"]
+            if isinstance(akt, (int, float)) and not pd.isna(akt) and tgl is not None:
+                tot_yrs = int(akt) + (int(inakt) if isinstance(inakt, (int, float)) and not pd.isna(inakt) else 0)
+                ret_end = add_years(tgl, tot_yrs).strftime("%d-%b-%Y")
+            else:
+                ret_end = "Permanen (Vital)"
+
+            if hold != "Clear":
+                disp = "TAHAN (LEGAL HOLD)"
+            elif nasib == "Permanen":
+                disp = "SIMPAN PERMANEN"
+            elif nasib == "Dinilai Kembali":
+                disp = "DINILAI KEMBALI"
+            else:
+                disp = "MUSNAH SESUAI JRA"
+        else:
+            kat, ret_end, disp, bia = "Dinamis", "-", "CEK JRA", "-"
+
+        kat_list.append(kat)
+        ret_end_list.append(ret_end)
+        disp_list.append(disp)
+        bia_list.append(bia)
+
+    df["Kategori"] = kat_list
+    df["Akhir Retensi"] = ret_end_list
+    df["Status Disposisi"] = disp_list
+    df["Target BIA"] = bia_list
+    return df
+
+
 def enrich_kpi(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     statuses = []
@@ -248,12 +412,80 @@ def enrich_kpi(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ==============================================================================
-# EXCEL LOADER (READS ALL 6 SHEETS CLEANLY FROM TEMPLATE_CAPSTONE...XLSX)
+# ROUND-TRIP EXCEL LOADER (READS ORIGINAL TEMPLATE OR APP-EXPORTED SNAPSHOT!)
 # ==============================================================================
+def _read_table_sheet(wb, sheet_name: str) -> pd.DataFrame:
+    ws = wb[sheet_name]
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+        return pd.DataFrame()
+    headers = [str(h).strip() if h is not None else f"Col_{i}" for i, h in enumerate(rows[0])]
+    data = [r for r in rows[1:] if any(v is not None for v in r)]
+    return pd.DataFrame(data, columns=headers)
+
+
 def load_workbook_data(source) -> dict:
     wb = openpyxl.load_workbook(source, data_only=False)
+    names = wb.sheetnames
 
-    # 1. Profil (Sheet 01)
+    # Detect whether this is an App Snapshot Export (flat table sheets) or Original Styled Template
+    is_snapshot = "Master_List_Dokumen" in names and "02_Master_List_Dokumen" not in names
+
+    if is_snapshot:
+        df_ml = _read_table_sheet(wb, "Master_List_Dokumen")
+        if "Tanggal Efektif" in df_ml.columns:
+            df_ml["Tanggal Efektif"] = df_ml["Tanggal Efektif"].apply(parse_excel_date)
+        df_ext = _read_table_sheet(wb, "Register_Eksternal")
+        if "Tanggal Berlaku" in df_ext.columns:
+            df_ext["Tanggal Berlaku"] = df_ext["Tanggal Berlaku"].apply(parse_excel_date)
+        if "Tanggal Kedaluwarsa" in df_ext.columns:
+            df_ext["Tanggal Kedaluwarsa"] = df_ext["Tanggal Kedaluwarsa"].apply(lambda v: parse_excel_date(v) or "Tetap (Pantau)")
+        df_jra = _read_table_sheet(wb, "JRA_Record_Filing")
+        df_rec = _read_table_sheet(wb, "Register_Record_Terbit") if "Register_Record_Terbit" in names else init_default_records()
+        if "Tanggal Terbit / Transaksi" in df_rec.columns:
+            df_rec["Tanggal Terbit / Transaksi"] = df_rec["Tanggal Terbit / Transaksi"].apply(parse_excel_date)
+        df_auth = _read_table_sheet(wb, "Authority_List")
+        df_rbac = _read_table_sheet(wb, "RBAC_Matrix") if "RBAC_Matrix" in names else pd.DataFrame()
+        df_wf = _read_table_sheet(wb, "Workflow_SLA") if "Workflow_SLA" in names else pd.DataFrame()
+        df_xref = _read_table_sheet(wb, "Cross_Reference_ANRI") if "Cross_Reference_ANRI" in names else pd.DataFrame()
+        df_road = _read_table_sheet(wb, "Roadmap_30_60_90")
+        df_kpi = _read_table_sheet(wb, "KPI_Dashboard")
+        audit_list = _read_table_sheet(wb, "Immutable_Audit_Trail").to_dict("records") if "Immutable_Audit_Trail" in names else init_audit_log()
+
+        # Load static profil from default template if available, else fallback
+        profil = {
+            "Nama Perusahaan": "PT Bukit Asam (Persero) Tbk — BUMN Sektor Pertambangan Batu Bara & Energi (Holding MIND ID)",
+            "Tanggal Presentasi": "17 Desember 2026",
+            "Unit Kerja Simulasi": "Operasi Tambang (Hauling/Blasting), HSE, Engineering, Pelabuhan (Kertapati/Teluk Bayur) & CMS",
+            "Kerangka Acuan": "ISO 9001:7.5, ISO 30301, ISO 27001, ISPS Code & UU 43/2009 (ANRI)",
+            "Permasalahan Utama": "Versi SOP ganda di pos kerja, gambar as-built belum terindeks, rekaman P2H tercecer, izin rawan kedaluwarsa & kontrol akses belum seragam.",
+            "Target Strategis": "Zero Uncontrolled Copy, Retrieval >= 97%, One Evidence Multiple Compliance",
+            "Ret_Diminta": 1450,
+            "Ret_Ditemukan": 1425,
+        }
+        if "Profil_Metadata" in names:
+            df_p = _read_table_sheet(wb, "Profil_Metadata")
+            for _, pr in df_p.iterrows():
+                profil[str(pr.iloc[0])] = pr.iloc[1]
+            profil["Ret_Diminta"] = int(profil.get("Ret_Diminta", 1450))
+            profil["Ret_Ditemukan"] = int(profil.get("Ret_Ditemukan", 1425))
+
+        return {
+            "profil": profil,
+            "ml": df_ml,
+            "ext": df_ext,
+            "jra": df_jra,
+            "rec": df_rec,
+            "auth": df_auth,
+            "rbac": df_rbac,
+            "wf": df_wf,
+            "xref": df_xref,
+            "road": df_road,
+            "kpi": df_kpi,
+            "audit_log": audit_list,
+        }
+
+    # --- ORIGINAL STYLED TEMPLATE CAPSTONE WORKBOOK ---
     ws1 = wb["01_Dashboard_Profil"]
     profil = {
         "Nama Perusahaan": ws1["B5"].value or "PT Bukit Asam (Persero) Tbk",
@@ -266,7 +498,6 @@ def load_workbook_data(source) -> dict:
         "Ret_Ditemukan": int(ws1["I17"].value or 1425),
     }
 
-    # 2. Master List Dokumen (Sheet 02, rows 7..N until RINGKASAN)
     ws2 = wb["02_Master_List_Dokumen"]
     ml_rows = []
     for r in range(7, ws2.max_row + 1):
@@ -291,7 +522,6 @@ def load_workbook_data(source) -> dict:
         })
     df_ml = pd.DataFrame(ml_rows)
 
-    # 3. Register Eksternal (Sheet 03, rows 6..N)
     ws3 = wb["03_Register_Eksternal"]
     ext_rows = []
     for r in range(6, ws3.max_row + 1):
@@ -314,7 +544,6 @@ def load_workbook_data(source) -> dict:
         })
     df_ext = pd.DataFrame(ext_rows)
 
-    # 4. JRA & Record Filing + Authority List (Sheet 04)
     ws4 = wb["04_JRA_Record_Filing"]
     jra_rows = []
     auth_start = None
@@ -360,7 +589,6 @@ def load_workbook_data(source) -> dict:
             })
     df_auth = pd.DataFrame(auth_rows)
 
-    # 5. RBAC, Workflow & Cross-Reference ANRI (Sheet 05)
     ws5 = wb["05_RBAC_Workflow_ANRI"]
     rbac_rows = []
     for r in range(6, 13):
@@ -409,7 +637,6 @@ def load_workbook_data(source) -> dict:
             })
     df_xref = pd.DataFrame(xref_rows)
 
-    # 6. Roadmap 30-60-90 & KPI (Sheet 06)
     ws6 = wb["06_Roadmap_30_60_90_KPI"]
     road_rows = []
     for r in range(6, 15):
@@ -444,17 +671,23 @@ def load_workbook_data(source) -> dict:
             })
     df_kpi = pd.DataFrame(kpi_rows)
 
+    df_rec = _read_table_sheet(wb, "07_Register_Record_Terbit") if "07_Register_Record_Terbit" in names else init_default_records()
+    if "Tanggal Terbit / Transaksi" in df_rec.columns:
+        df_rec["Tanggal Terbit / Transaksi"] = df_rec["Tanggal Terbit / Transaksi"].apply(parse_excel_date)
+
     return {
         "profil": profil,
         "ml": df_ml,
         "ext": df_ext,
         "jra": df_jra,
+        "rec": df_rec,
         "auth": df_auth,
         "rbac": df_rbac,
         "wf": df_wf,
         "xref": df_xref,
         "road": df_road,
         "kpi": df_kpi,
+        "audit_log": init_audit_log(),
     }
 
 
@@ -492,6 +725,16 @@ def init_audit_log() -> list:
         },
         {
             "Correlation ID": "LOG-2026-0004",
+            "Timestamp (WIB)": "2026-12-14 09:45:18",
+            "Actor": "Supervisor OPS TAL",
+            "Role": "Pengguna / Operator Site",
+            "Action": "RECORD_CAPTURE",
+            "Target Object": "BA-OPS-RC-2026-026",
+            "Result": "ALLOWED",
+            "Detail / Alasan": "Capture P2H HD785-04 + SHA-256: 9F4A2B1C8D7E6012 (terhubung BA-REC-HSE-01)",
+        },
+        {
+            "Correlation ID": "LOG-2026-0005",
             "Timestamp (WIB)": "2026-12-16 14:22:09",
             "Actor": "Legal Counsel PTBA",
             "Role": "Approver (Manajer / GM / KTT / Direksi)",
@@ -522,12 +765,19 @@ def append_audit(actor: str, role: str, action: str, target: str, result: str, d
 
 
 def build_export_excel(data_dict: dict, audit_df: pd.DataFrame) -> bytes:
+    """Exports a clean, round-trip re-uploadable Excel workbook containing ALL registers & Audit Trail."""
     out = io.BytesIO()
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        prof_df = pd.DataFrame(list(data_dict["profil"].items()), columns=["Parameter", "Nilai"])
+        prof_df.to_excel(writer, sheet_name="Profil_Metadata", index=False)
         data_dict["ml"].to_excel(writer, sheet_name="Master_List_Dokumen", index=False)
         data_dict["ext"].to_excel(writer, sheet_name="Register_Eksternal", index=False)
         data_dict["jra"].to_excel(writer, sheet_name="JRA_Record_Filing", index=False)
+        data_dict["rec"].to_excel(writer, sheet_name="Register_Record_Terbit", index=False)
         data_dict["auth"].to_excel(writer, sheet_name="Authority_List", index=False)
+        data_dict["rbac"].to_excel(writer, sheet_name="RBAC_Matrix", index=False)
+        data_dict["wf"].to_excel(writer, sheet_name="Workflow_SLA", index=False)
+        data_dict["xref"].to_excel(writer, sheet_name="Cross_Reference_ANRI", index=False)
         data_dict["road"].to_excel(writer, sheet_name="Roadmap_30_60_90", index=False)
         data_dict["kpi"].to_excel(writer, sheet_name="KPI_Dashboard", index=False)
         audit_df.to_excel(writer, sheet_name="Immutable_Audit_Trail", index=False)
@@ -539,8 +789,9 @@ def build_export_excel(data_dict: dict, audit_df: pd.DataFrame) -> bytes:
 # ==============================================================================
 def load_initial_state(excel_source):
     data = load_workbook_data(excel_source)
+    audit_init = data.pop("audit_log", init_audit_log())
     st.session_state.data = data
-    st.session_state.audit_log = init_audit_log()
+    st.session_state.audit_log = audit_init
     st.session_state.dcr_list = [
         {
             "DCR ID": "BA-DCR-2026-041",
@@ -571,7 +822,7 @@ if "data" not in st.session_state:
 # SIDEBAR: GOVERNANCE CONTROL PANEL (RBAC SIMULATOR & EXCEL LOADER)
 # ==============================================================================
 with st.sidebar:
-    st.markdown("### 🛡️ PTBA EDMS Control Panel")
+    st.markdown("### 🛡️ PTBA EDMS Control Panel v2")
     st.caption("Governance • Traceability • Operational Assurance")
 
     st.markdown("---")
@@ -579,8 +830,8 @@ with st.sidebar:
     active_role = st.selectbox(
         "Pilih Peran Aktif:",
         ROLES,
-        index=5,  # Default: MR / Lead Auditor Internal
-        help="Ubah peran untuk menguji kontrol akses (Default View, Watermark, Uji Negatif Release/Recall, Legal Hold & Audit Trail).",
+        index=4,  # Default: Document Controller (DC) agar siap langsung coba tambah dokumen & record!
+        help="Ganti peran untuk menguji kontrol RBAC (Tambah Dokumen, Capture Record, Default View, Uji Negatif Release, Legal Hold & Audit Trail).",
     )
     active_user = st.text_input(
         "Nama / User ID Aktif:",
@@ -588,15 +839,15 @@ with st.sidebar:
     )
 
     if active_role == "Pengguna / Operator Site":
-        st.info("🔒 Mode Operator: Hanya versi **Berlaku** yang tampil. Akses draf, arsip *obsolete*, *release*, & *audit trail* diblokir.")
+        st.info("🔒 **Mode Operator:** Hanya versi *Berlaku* yang tampil. Dapat melakukan *Capture Record* lapangan (P2H/Log), namun diblokir untuk registrasi/rilis dokumen.")
     elif active_role == "Penyusun / Process Owner":
-        st.warning("📝 Mode Penyusun: Dapat mengajukan DCR & mengubah draf, tetapi **diblokir** saat mencoba *Release* langsung (Uji Negatif Praktik 7).")
+        st.warning("📝 **Mode Penyusun:** Dapat mendaftarkan **Draft Dokumen** & *Capture Record*, namun **diblokir** merilis status `Berlaku` langsung (Uji Negatif UAT).")
     elif active_role == "Document Controller (DC)":
-        st.success("✅ Mode DC: Berwenang menerbitkan (*Release*), menarik (*Recall*), mengelola *Master Register* & *Audit Trail*.")
+        st.success("✅ **Mode DC:** Berwenang penuh mendaftarkan & menerbitkan **Dokumen Baru**, *Capture Record*, *Recall*, JRA & *Audit Trail*.")
     elif active_role == "MR / Lead Auditor Internal":
-        st.info("🔎 Mode Lead Auditor: Akses *Read-Only* penuh ke seluruh dokumen, arsip & *Immutable Audit Trail* (independen, tidak mengubah isi).")
+        st.info("🔎 **Mode Lead Auditor:** Akses *Read-Only* penuh ke seluruh dokumen, rekaman & *Immutable Audit Trail* (independen, tidak mengubah isi).")
     elif active_role == "Approver (Manajer / GM / KTT / Direksi)":
-        st.success("✍️ Mode Approver: Berwenang mengesahkan DCR (Gate 5) & menetapkan/melepas *Legal Hold*.")
+        st.success("✍️ **Mode Approver:** Berwenang mengesahkan DCR (Gate 5), mengatur JRA & menetapkan/melepas *Legal Hold*.")
 
     st.markdown("---")
     ref_date = st.date_input(
@@ -606,16 +857,16 @@ with st.sidebar:
     )
 
     st.markdown("---")
-    st.markdown("#### 📂 Sinkronisasi Excel")
+    st.markdown("#### 📂 Sinkronisasi Excel (Round-Trip)")
     uploaded_xlsx = st.file_uploader(
-        "Unggah Template Excel (.xlsx):",
+        "Unggah Template / Snapshot Excel (.xlsx):",
         type=["xlsx"],
-        help="Unggah versi terbaru Template_Capstone_Document_Control_Filing_PTBA.xlsx untuk memperbarui seluruh dashboard.",
+        help="Mendukung file Template Capstone asli MAUPUN file Snapshot hasil unduhan dari Tab 6 (termasuk Dokumen & Record baru!).",
     )
     if uploaded_xlsx is not None:
         if st.button("🔄 Muat Data Excel Unggahan", use_container_width=True):
             load_initial_state(uploaded_xlsx)
-            append_audit(active_user, active_role, "EXCEL_SYNC", uploaded_xlsx.name, "ALLOWED", "Reload seluruh 6 sheet dari file unggahan")
+            append_audit(active_user, active_role, "EXCEL_SYNC", uploaded_xlsx.name, "ALLOWED", "Reload data & register dari file Excel unggahan")
             st.success("Data berhasil diperbarui dari Excel!")
             st.rerun()
 
@@ -628,6 +879,7 @@ with st.sidebar:
 df_ml = enrich_master_list(st.session_state.data["ml"], ref_date)
 df_ext = enrich_external_register(st.session_state.data["ext"], ref_date)
 df_jra = enrich_jra(st.session_state.data["jra"])
+df_rec = enrich_records(st.session_state.data["rec"], df_jra)
 df_auth = st.session_state.data["auth"]
 df_rbac = st.session_state.data["rbac"]
 df_wf = st.session_state.data["wf"]
@@ -642,10 +894,10 @@ profil = st.session_state.data["profil"]
 st.markdown(
     f"""
     <div class="main-banner">
-        <h1>🛡️ CORPORATE EDMS & DOCUMENT CONTROL HUB — PT BUKIT ASAM (PERSERO) TBK</h1>
+        <h1>🛡️ CORPORATE EDMS & DOCUMENT CONTROL HUB v2 — PT BUKIT ASAM (PERSERO) TBK</h1>
         <p>
-            <b>Governance • Traceability • Operational Assurance</b> &nbsp;|&nbsp;
-            Integrasi ISO 9001:7.5 • ISO 14001/45001/50001 • ISO 30301 • ISO/IEC 27001 • ISPS Code • BIA (ISO 22317) • 4 Pilar ANRI<br/>
+            <b>Maintain (Documents) &amp; Retain (Captured Records)</b> &nbsp;|&nbsp;
+            ISO 9001:7.5 • ISO 14001/45001/50001 • ISO 30301 • ISO 15489 • ISO/IEC 27001 • ISPS Code • BIA • 4 Pilar ANRI<br/>
             Peran Aktif: <b>{active_role}</b> ({active_user}) &nbsp;|&nbsp; Tanggal Referensi: <b>{ref_date.strftime('%d %b %Y')}</b>
         </p>
     </div>
@@ -654,13 +906,13 @@ st.markdown(
 )
 
 # ==============================================================================
-# NAVIGATION TABS (MIRRORING ALL 6 EXCEL SHEETS)
+# NAVIGATION TABS
 # ==============================================================================
 tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "📊 01. Executive Dashboard",
-    "📁 02. Master List & Hub",
+    "📁 02. Master List & Registrasi Dokumen",
     "🚨 03. Radar Eksternal & Izin",
-    "🗄️ 04. JRA, Legal Hold & Filing",
+    "🗄️ 04. Record Baru, JRA & Legal Hold",
     "🔐 05. RBAC, DCR & ANRI-ISO",
     "🗺️ 06. Roadmap 30-60-90 & Export",
 ])
@@ -669,7 +921,7 @@ tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
 # TAB 1: EXECUTIVE DASHBOARD & PROFIL
 # ==============================================================================
 with tab1:
-    with st.expander("🏢 Profil Unit Kerja & Permasalahan Utama (Ringkasan Capstone)", expanded=True):
+    with st.expander("🏢 Profil Unit Kerja & Permasalahan Utama (Ringkasan Capstone)", expanded=False):
         c_p1, c_p2 = st.columns(2)
         with c_p1:
             st.markdown(f"**Nama Perusahaan:** {profil['Nama Perusahaan']}")
@@ -680,20 +932,19 @@ with tab1:
             st.markdown(f"**Kerangka Acuan:** {profil['Kerangka Acuan']}")
             st.markdown(f"**Target Strategis:** {profil['Target Strategis']}")
 
-    # 5 KPI Summary Cards
     aktif_cnt = int(df_ml["Status Dokumen"].isin(["Berlaku", "Review"]).sum())
+    rec_cnt = len(df_rec)
+    rec_hold_cnt = int((df_rec["Status Legal Hold"] != "Clear").sum())
     ext_kritis = int(df_ext["Alert Status"].isin(["EXPIRED - BLOKIR", "KRITIS (H-30)", "PERINGATAN (H-90)"]).sum())
     vital_cnt = int((df_jra["Kategori Arsip"] == "Arsip Vital").sum())
-    hold_cnt = int((df_jra["Status Legal Hold"] != "Clear").sum())
-    total_sla = int(df_wf["SLA (Hari Kerja)"].sum())
     kpi_ok = int((df_kpi["Status Pencapaian"] == "TERCAPAI").sum())
 
     k1, k2, k3, k4, k5 = st.columns(5)
     cards_ui = [
         (k1, "Dokumen Terkendali Aktif", f"{aktif_cnt} Dokumen", f"Dari {len(df_ml)} total entri Master List"),
-        (k2, "Izin / Eksternal Kritis", f"{ext_kritis} Item", "Status Expired / H-30 / H-90"),
-        (k3, "Arsip Vital & Legal Hold", f"{vital_cnt} Vital | {hold_cnt} Hold", "Backup 3-2-1 BIA & Blokir Musnah"),
-        (k4, "Lead Time Workflow DCR", f"{total_sla} Hari Kerja", "6 Gate Paralel + Fast-Track K3"),
+        (k2, "Record Terbit (Captured)", f"{rec_cnt} Rekaman", f"{rec_hold_cnt} Record dalam Legal Hold"),
+        (k3, "Izin / Eksternal Kritis", f"{ext_kritis} Item", "Status Expired / H-30 / H-90"),
+        (k4, "Klasifikasi Arsip Vital", f"{vital_cnt} Jenis Vital", "Backup 3-2-1 BIA & Permanen ANRI"),
         (k5, "KPI Tercapai", f"{kpi_ok} / {len(df_kpi)}", "Target utama Retrieval >= 97%"),
     ]
     for col_obj, lbl, val, sub in cards_ui:
@@ -711,7 +962,6 @@ with tab1:
 
     st.markdown("<br/>", unsafe_allow_html=True)
 
-    # Charts Row
     ch1, ch2 = st.columns(2)
     with ch1:
         st.subheader("Distribusi Master List per Fungsi")
@@ -739,7 +989,6 @@ with tab1:
         fig2.update_layout(barmode="group", height=340, xaxis_title="Persentase (%)", xaxis=dict(range=[0, 108]), margin=dict(l=10, r=10, t=20, b=10), legend=dict(orientation="h", y=-0.22))
         st.plotly_chart(fig2, use_container_width=True)
 
-    # Interactive Retrieval Ratio Calculator
     st.markdown("---")
     st.subheader("🧮 Kalkulator Interaktif Retrieval Ratio (Simulasi Praktik 4)")
     rc1, rc2, rc3, rc4 = st.columns([1.2, 1.2, 1.0, 1.6])
@@ -768,13 +1017,116 @@ with tab1:
             st.error(f"❌ DI BAWAH TARGET — Gap absolut: **{gap_n} berkas** (wajib CAPA indeksasi & *Office 5S* segera!).")
 
 # ==============================================================================
-# TAB 2: CORPORATE DOCUMENT HUB & MASTER LIST
+# TAB 2: CORPORATE DOCUMENT HUB, MASTER LIST & LIVE REGISTRASI DOKUMEN BARU
 # ==============================================================================
 with tab2:
-    st.subheader("📁 Corporate Document Hub & Master List Terkendali")
+    st.subheader("📁 Corporate Document Hub & Master List Terkendali (MAINTAIN)")
     st.caption(
-        "Prinsip EDC: Satu nomor induk stabil (tidak dipakai ulang), revisi dipisah, dan **Default View pengguna operasional hanya menampilkan versi Berlaku**."
+        "Prinsip EDC: Nomor induk stabil (tidak pernah dipakai ulang meski dicabut), revisi dipisah, dan **Default View Operator hanya menampilkan versi Berlaku**."
     )
+
+    # --- NEW FEATURE: LIVE DOCUMENT REGISTRATION FORM ---
+    with st.expander("➕ Registrasi Dokumen Terkendali Baru / Revisi Baru ke Master List", expanded=False):
+        st.markdown(
+            "**Aturan RBAC:** Hanya **Document Controller (DC)** yang berwenang menerbitkan status `Berlaku` / `Review` (dan *auto-supersede* versi lama). "
+            "**Penyusun / Process Owner** hanya dapat mendaftarkan status `Draft`. Peran lain akan diblokir otomatis (*Segregation of Duties*)."
+        )
+
+        # Auto-ID Helper outside form so it updates dynamically
+        h1, h2, h3 = st.columns([1, 1, 2])
+        with h1:
+            reg_fungsi = st.selectbox("Fungsi / Owner:", FUNGSI_LIST, key="reg_doc_func")
+        with h2:
+            reg_jenis = st.selectbox("Jenis Kode:", JENIS_LIST, index=1, key="reg_doc_jenis")
+        suggested_id = suggest_next_doc_id(st.session_state.data["ml"], reg_fungsi, reg_jenis)
+        with h3:
+            st.info(f"💡 Saran Nomor Unik Otomatis Berikutnya: **`{suggested_id}`** (atau ketik Doc ID lama jika ingin menerbitkan **revisi baru**).")
+
+        with st.form("form_add_document", clear_on_submit=True):
+            fc1, fc2, fc3 = st.columns([1.2, 2.2, 1.0])
+            with fc1:
+                in_doc_id = st.text_input("Doc ID (Stabil)*:", value=suggested_id)
+                in_hier = st.selectbox("Hierarki (L1–L4):", HIERARKI_LIST, index=1)
+                in_rev = st.text_input("Nomor Revisi*:", value="Rev.00")
+            with fc2:
+                in_judul = st.text_input("Judul Dokumen*:", placeholder="Contoh: Prosedur Pengelolaan Limbah B3 Area Tambang")
+                in_path = st.text_input(
+                    "Lokasi Resmi (EDMS Path)*:",
+                    value=f"/BA/{reg_fungsi}/{reg_jenis}/Controlled",
+                )
+                in_dist = st.text_input(
+                    "Kontrol Distribusi / Catatan Recall:",
+                    value="Portal SSO + Tautan QR; Wajib Acknowledgement unit terkait",
+                )
+            with fc3:
+                in_eff = st.date_input("Tanggal Efektif:", value=ref_date)
+                in_cyc = st.number_input("Siklus Review (Thn):", min_value=1, max_value=5, value=1)
+                in_status = st.selectbox("Status Dokumen:", STATUS_DOC_LIST, index=0)
+                in_skkad = st.selectbox("Klasifikasi SKKAD / 27001:", SKKAD_LIST, index=1)
+
+            auto_supersede = st.checkbox(
+                "🔄 Jika Doc ID sudah ada dengan status 'Berlaku', otomatis ubah versi lama menjadi 'Superseded' (Obsolete) & catat Recall",
+                value=True,
+            )
+            submit_doc = st.form_submit_button("✅ Simpan & Daftarkan Dokumen ke Master List", use_container_width=True)
+
+            if submit_doc:
+                doc_id_clean = in_doc_id.strip().upper()
+                judul_clean = in_judul.strip()
+                rev_clean = in_rev.strip()
+
+                # 1. Validasi RBAC
+                if active_role not in ("Document Controller (DC)", "Penyusun / Process Owner"):
+                    append_audit(active_user, active_role, "DOC_REGISTER_BLOCKED", doc_id_clean or "(kosong)", "DENIED", f"Peran {active_role} tidak berwenang menambah Master List")
+                    st.error(f"🚫 ACCESS DENIED! Peran **{active_role}** tidak berwenang mendaftarkan dokumen baru (hanya **Document Controller** atau **Penyusun** untuk Draft). Dicatat di Audit Trail!")
+                elif active_role == "Penyusun / Process Owner" and in_status != "Draft":
+                    append_audit(active_user, active_role, "DOC_RELEASE_BYPASS", f"{doc_id_clean} ({rev_clean})", "DENIED", f"Penyusun mencoba mendaftarkan langsung sebagai '{in_status}' tanpa DC/Approval")
+                    st.error(f"🚫 ACCESS DENIED (Uji Negatif RBAC)! **Penyusun / Process Owner** hanya boleh mendaftarkan status **`Draft`**, bukan `{in_status}`. Penerbitan resmi wajib lewat **Document Controller (DC)**!")
+                elif not doc_id_clean or not judul_clean or not rev_clean:
+                    st.warning("⚠️ Doc ID, Judul Dokumen, dan Nomor Revisi wajib diisi.")
+                else:
+                    cur_ml = st.session_state.data["ml"]
+                    # 2. Cek larangan pakai ulang nomor yang sudah Dicabut
+                    dicabut_ids = set(cur_ml[cur_ml["Status Dokumen"] == "Dicabut"]["Doc ID"].astype(str).str.upper())
+                    dup_pair = cur_ml[(cur_ml["Doc ID"].astype(str).str.upper() == doc_id_clean) & (cur_ml["Revisi"].astype(str).str.upper() == rev_clean.upper())]
+
+                    if doc_id_clean in dicabut_ids:
+                        append_audit(active_user, active_role, "DOC_ID_REUSE_BLOCKED", doc_id_clean, "DENIED", "Pelanggaran prinsip ISO 9001:7.5 — nomor dokumen Dicabut tidak boleh dipakai ulang")
+                        st.error(f"🚫 NOMOR DITOLAK! Doc ID **`{doc_id_clean}`** pernah berstatus **`Dicabut`**. Sesuai kaidah Document Control, nomor lama tidak boleh dipakai ulang!")
+                    elif len(dup_pair) > 0:
+                        st.error(f"🚫 DUPLIKASI! Kombinasi **`{doc_id_clean}` ({rev_clean})** sudah ada di Master List. Naikkan nomor revisinya (misal `Rev.01` / `Rev.02`).")
+                    else:
+                        superseded_note = ""
+                        if auto_supersede and in_status == "Berlaku":
+                            old_mask = (cur_ml["Doc ID"].astype(str).str.upper() == doc_id_clean) & (cur_ml["Status Dokumen"] == "Berlaku")
+                            if old_mask.any():
+                                old_revs = cur_ml.loc[old_mask, "Revisi"].tolist()
+                                cur_ml.loc[old_mask, "Status Dokumen"] = "Superseded"
+                                cur_ml.loc[old_mask, "Lokasi Resmi (EDMS Path)"] = cur_ml.loc[old_mask, "Lokasi Resmi (EDMS Path)"].str.replace("/Controlled", "/Archive", regex=False)
+                                cur_ml.loc[old_mask, "Kontrol Distribusi / Recall"] = f"Status OBSOLETE; digantikan oleh {rev_clean} ({ref_date.strftime('%d-%b-%Y')})"
+                                append_audit("EDMS-SYSTEM", "System Automated", "AUTO_SUPERSEDE", f"{doc_id_clean} ({', '.join(old_revs)})", "ALLOWED", f"Otomatis dipindah ke Archive karena terbit {rev_clean}")
+                                superseded_note = f" Versi lama ({', '.join(old_revs)}) otomatis diubah menjadi **Superseded (Archive)**."
+
+                        new_no = int(pd.to_numeric(cur_ml["No"], errors="coerce").max() or 0) + 1
+                        new_row = pd.DataFrame([{
+                            "No": new_no,
+                            "Doc ID": doc_id_clean,
+                            "Judul Dokumen": judul_clean,
+                            "Hierarki": in_hier,
+                            "Jenis": reg_jenis,
+                            "Fungsi / Owner": reg_fungsi,
+                            "Revisi": rev_clean,
+                            "Tanggal Efektif": in_eff,
+                            "Siklus Review (Thn)": int(in_cyc),
+                            "Status Dokumen": in_status,
+                            "Klasifikasi SKKAD / 27001": in_skkad,
+                            "Lokasi Resmi (EDMS Path)": in_path.strip(),
+                            "Kontrol Distribusi / Recall": in_dist.strip(),
+                        }])
+                        st.session_state.data["ml"] = pd.concat([cur_ml, new_row], ignore_index=True)
+                        append_audit(active_user, active_role, "DOC_REGISTER", f"{doc_id_clean} ({rev_clean})", "ALLOWED", f"Dokumen baru '{judul_clean}' status {in_status} ({in_skkad})")
+                        st.success(f"✅ Dokumen **`{doc_id_clean}` ({rev_clean})** berhasil didaftarkan ke Master List!{superseded_note}")
+                        st.rerun()
 
     # RBAC-enforced filtering
     is_operator = active_role == "Pengguna / Operator Site"
@@ -815,6 +1167,8 @@ with tab2:
             return "background-color: #DCFCE7; color: #166534; font-weight: bold;"
         if val == "Review":
             return "background-color: #FEF3C7; color: #92400E; font-weight: bold;"
+        if val == "Draft":
+            return "background-color: #DBEAFE; color: #1E40AF; font-weight: bold;"
         if val == "Superseded":
             return "background-color: #E2E8F0; color: #475569; font-weight: bold;"
         if val == "Dicabut":
@@ -832,10 +1186,8 @@ with tab2:
         hide_index=True,
     )
 
-    # Interactive Document Preview, Watermark & UAT Negative Test Simulator
     st.markdown("---")
     st.subheader("🔎 Pratinjau Terkendali, Watermark Dinamis & Uji RBAC (UAT Praktik 7)")
-
     if len(df_view) > 0:
         doc_options = [f"{r['Doc ID']} | {r['Revisi']} — {r['Judul Dokumen']}" for _, r in df_view.iterrows()]
         chosen_label = st.selectbox("Pilih Dokumen untuk Pratinjau / Simulasi Kontrol:", doc_options)
@@ -937,7 +1289,6 @@ with tab3:
         hide_index=True,
     )
 
-    # Bar chart of expiring documents (< 400 days)
     exp_plot = df_ext[df_ext["Sisa Hari Berlaku"].notna()].copy()
     exp_plot["Sisa Hari Berlaku"] = exp_plot["Sisa Hari Berlaku"].astype(int)
     exp_near = exp_plot[exp_plot["Sisa Hari Berlaku"] <= 400].sort_values("Sisa Hari Berlaku")
@@ -971,11 +1322,20 @@ with tab3:
         st.success(f"📨 Notifikasi eskalasi berhasil dikirim untuk **{len(targets)} item** ({', '.join(targets)}) dan dicatat di Audit Trail!")
 
 # ==============================================================================
-# TAB 4: JRA, LEGAL HOLD & FILING HYBRID
+# TAB 4: CAPTURED RECORDS REGISTER (RECORD BARU), JRA, LEGAL HOLD & AUTHORITY
 # ==============================================================================
 with tab4:
-    st.subheader("🗄️ Jadwal Retensi Arsip (JRA), Simulator Legal Hold & Authority List")
-    st.caption("Prinsip Emas: **Obsolete ≠ Musnah**. Disposisi wajib lolos cek JRA + **Legal Hold** + Persetujuan Owner & Legal + Berita Acara Pemusnahan.")
+    st.subheader("🗄️ Register Rekaman Terbit (RETAIN), Jadwal Retensi Arsip (JRA) & Legal Hold")
+    st.caption(
+        "Dikotomi ISO 9001:7.5 & ISO 15489: **Rekaman (Record)** adalah bukti kegiatan yang telah terbit — **immutable** (tidak boleh ditimpa), "
+        "mewarisi retensi dari **JRA**, dilindungi **SHA-256 Hash**, dan tunduk pada **Legal Hold**."
+    )
+
+    sub_rec, sub_jra, sub_auth = st.tabs([
+        "📑 Register Record Terbit & Capture Baru",
+        "⚖️ Jadwal Retensi Arsip (JRA) & Legal Hold",
+        "📚 Authority List & Cross-Reference",
+    ])
 
     def style_hold(val):
         if val != "Clear":
@@ -987,28 +1347,198 @@ with tab4:
             return "background-color: #FEF3C7; color: #92400E; font-weight: bold;"
         return ""
 
-    st.dataframe(
-        df_jra.style.map(style_hold, subset=["Status Legal Hold"]).map(style_vital, subset=["Kategori Arsip"]),
-        use_container_width=True,
-        hide_index=True,
-    )
+    # --------------------------------------------------------------------------
+    # SUB-TAB 4A: CAPTURED RECORDS REGISTER + FORM CAPTURE RECORD BARU
+    # --------------------------------------------------------------------------
+    with sub_rec:
+        with st.expander("➕ Capture / Registrasi Record Baru (Bukti Kegiatan yang Baru Terbit)", expanded=True):
+            st.markdown(
+                "**Kontrol Integritas (ISO 15489 & PerANRI 6/2021):** Setiap record baru wajib ditautkan ke **Kode Klasifikasi JRA** agar masa retensi & target BIA "
+                "terhitung otomatis. Unggah bukti file (opsional) untuk menghasilkan **SHA-256 Integrity Hash** secara otomatis."
+            )
 
-    st.markdown("---")
-    j_left, j_right = st.columns([1.2, 1.0])
+            rh1, rh2, rh3 = st.columns([1, 1.8, 1.6])
+            with rh1:
+                rec_func = st.selectbox("Fungsi Pencipta Record:", FUNGSI_LIST, key="rec_cap_func")
+            jra_choices = [f"{r['Kode Klasifikasi']} — {r['Jenis Rekaman / Arsip'][:45]}" for _, r in df_jra.iterrows()]
+            with rh2:
+                rec_jra_pick = st.selectbox("Tautkan ke Klasifikasi JRA*:", jra_choices, key="rec_cap_jra")
+                rec_jra_code = rec_jra_pick.split(" — ")[0].strip()
+            sugg_rec_id = suggest_next_record_id(st.session_state.data["rec"], rec_func, ref_date.year)
+            with rh3:
+                st.info(f"💡 Saran Record ID Otomatis: **`{sugg_rec_id}`** (otomatis mewarisi retensi `{rec_jra_code}`).")
 
-    with j_left:
+            with st.form("form_capture_record", clear_on_submit=True):
+                rc_c1, rc_c2, rc_c3 = st.columns([1.2, 1.8, 1.2])
+                with rc_c1:
+                    in_rec_id = st.text_input("Record ID (Unik)*:", value=sugg_rec_id)
+                    in_rec_date = st.date_input("Tanggal Terbit / Transaksi*:", value=ref_date)
+                    in_rec_site = st.text_input("Site / Lokasi*:", value="Tanjung Enim (TAL)")
+                    in_rec_tx = st.text_input("ID Transaksi / Aset / PO / WO:", placeholder="Misal: WO-2026-089 / HD785-08")
+                with rc_c2:
+                    in_rec_title = st.text_input("Judul / Perihal Rekaman*:", placeholder="Contoh: Checklist P2H Dump Truck HD785-08 Shift 1")
+                    doc_ref_opts = ["(Tanpa Blank Form / Eksternal)"] + [f"{r['Doc ID']} ({r['Revisi']})" for _, r in df_ml[df_ml["Status Dokumen"] == "Berlaku"].iterrows()]
+                    in_rec_docref = st.selectbox("Dokumen / Blank Form Acuan:", doc_ref_opts)
+                    in_rec_loc = st.text_input("Locator Fisik (Gedung-Rak-Boks):", value=f"GD-{rec_func}-R01-B05")
+                    in_rec_path = st.text_input("EDMS Path Penyimpanan:", value=f"/BA/{rec_func}/Records/{ref_date.year}/{ref_date.month:02d}")
+                with rc_c3:
+                    in_rec_media = st.selectbox("Media Rekaman:", ["Digital (Born-Digital PDF/A)", "Hybrid (Form Cetak + Scan PDF/A)", "Digital (e-Sign UU ITE)", "Fisik (Kertas Asli)"])
+                    in_rec_hold = st.selectbox("Status Legal Hold Awal:", HOLD_LIST, index=0)
+                    in_rec_file = st.file_uploader("Lampiran Bukti (Opsional — untuk SHA-256 Hash):", type=["pdf", "png", "jpg", "xlsx", "docx", "csv"])
+                    st.caption("Jika tanpa lampiran, sistem membangkitkan hash dari metadata + timestamp.")
+
+                confirm_immutable = st.checkbox(
+                    "🔒 Saya menyatakan rekaman ini autentik, lengkap, dan terkunci sebagai bukti resmi (Immutable — koreksi hanya lewat record suplemen terlacak).",
+                    value=True,
+                )
+                submit_rec = st.form_submit_button("✅ Capture & Kunci Record Baru ke Register", use_container_width=True)
+
+                if submit_rec:
+                    rid_clean = in_rec_id.strip().upper()
+                    rtitle_clean = in_rec_title.strip()
+
+                    if active_role == "MR / Lead Auditor Internal":
+                        append_audit(active_user, active_role, "RECORD_CAPTURE_BLOCKED", rid_clean or "(kosong)", "DENIED", "Auditor Internal bersifat independen (Read-Only) dan tidak boleh menginput rekaman operasional")
+                        st.error("🚫 ACCESS DENIED! Peran **MR / Lead Auditor Internal** bersifat independen (*Read-Only*) dan tidak boleh meng-capture rekaman operasional. Ganti peran ke **Operator / Penyusun / DC** di sidebar!")
+                    elif not confirm_immutable:
+                        st.warning("⚠️ Centang pernyataan autentisitas & *immutable* terlebih dahulu sebelum mengunci rekaman.")
+                    elif not rid_clean or not rtitle_clean:
+                        st.warning("⚠️ Record ID dan Judul / Perihal Rekaman wajib diisi.")
+                    else:
+                        cur_rec = st.session_state.data["rec"]
+                        if rid_clean in set(cur_rec["Record ID"].astype(str).str.upper()):
+                            st.error(f"🚫 DUPLIKASI! Record ID **`{rid_clean}`** sudah terdaftar dan tidak boleh ditimpa (ISO 15489 Integrity).")
+                        else:
+                            if in_rec_file is not None:
+                                hash_val = compute_sha256_short(in_rec_file.getvalue())
+                                file_note = f"File: {in_rec_file.name}"
+                            else:
+                                meta_seed = f"{rid_clean}|{rtitle_clean}|{in_rec_date}|{active_user}|{datetime.datetime.now().isoformat()}".encode("utf-8")
+                                hash_val = compute_sha256_short(meta_seed)
+                                file_note = "Metadata-Hash"
+
+                            new_rno = int(pd.to_numeric(cur_rec["No"], errors="coerce").max() or 0) + 1
+                            new_rec_df = pd.DataFrame([{
+                                "No": new_rno,
+                                "Record ID": rid_clean,
+                                "Judul / Perihal Rekaman": rtitle_clean,
+                                "Kode Klasifikasi JRA": rec_jra_code,
+                                "Doc Acuan (Blank Form)": in_rec_docref,
+                                "Fungsi / Owner": rec_func,
+                                "Tanggal Terbit / Transaksi": in_rec_date,
+                                "Site / Lokasi": in_rec_site.strip(),
+                                "ID Transaksi / Aset": in_rec_tx.strip() or "-",
+                                "Media": in_rec_media,
+                                "Locator Fisik": in_rec_loc.strip(),
+                                "EDMS Path": in_rec_path.strip(),
+                                "Status Legal Hold": in_rec_hold,
+                                "Hash Integritas (SHA-256)": hash_val,
+                                "Captured By": active_user,
+                            }])
+                            st.session_state.data["rec"] = pd.concat([cur_rec, new_rec_df], ignore_index=True)
+                            append_audit(active_user, active_role, "RECORD_CAPTURE", rid_clean, "ALLOWED", f"Capture '{rtitle_clean}' | JRA: {rec_jra_code} | SHA-256: {hash_val} ({file_note})")
+                            st.success(f"✅ Record **`{rid_clean}`** berhasil di-capture dan dikunci! **SHA-256 Hash:** `{hash_val}` — otomatis terhubung ke JRA `{rec_jra_code}`.")
+                            st.rerun()
+
+        # Search & Display Captured Records Table
+        rf1, rf2 = st.columns([2, 1])
+        with rf1:
+            q_rec = st.text_input("🔍 Cari Record ID / Judul / ID Transaksi / Hash:", placeholder="Misal: P2H, BAST, ISPS, WO-2026...")
+        with rf2:
+            sel_rec_func = st.multiselect("Filter Fungsi Record:", sorted(df_rec["Fungsi / Owner"].unique().tolist()))
+
+        df_rec_view = df_rec.copy()
+        if q_rec:
+            rmask = (
+                df_rec_view["Record ID"].str.contains(q_rec, case=False, na=False)
+                | df_rec_view["Judul / Perihal Rekaman"].str.contains(q_rec, case=False, na=False)
+                | df_rec_view["ID Transaksi / Aset"].str.contains(q_rec, case=False, na=False)
+                | df_rec_view["Hash Integritas (SHA-256)"].str.contains(q_rec, case=False, na=False)
+            )
+            df_rec_view = df_rec_view[rmask]
+        if sel_rec_func:
+            df_rec_view = df_rec_view[df_rec_view["Fungsi / Owner"].isin(sel_rec_func)]
+
+        rec_disp_cols = [
+            "Record ID", "Judul / Perihal Rekaman", "Kode Klasifikasi JRA", "Kategori",
+            "Fungsi / Owner", "Tanggal Terbit / Transaksi", "Akhir Retensi",
+            "Status Legal Hold", "Status Disposisi", "ID Transaksi / Aset",
+            "Locator Fisik", "Hash Integritas (SHA-256)", "Captured By"
+        ]
+        st.dataframe(
+            df_rec_view[rec_disp_cols].style.map(style_hold, subset=["Status Legal Hold"]).map(style_vital, subset=["Kategori"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    # --------------------------------------------------------------------------
+    # SUB-TAB 4B: JRA TABLE, LEGAL HOLD SIMULATOR & TAMBAH KLASIFIKASI JRA BARU
+    # --------------------------------------------------------------------------
+    with sub_jra:
+        with st.expander("➕ Tambah Aturan Klasifikasi JRA Baru (Khusus DC / Approver)", expanded=False):
+            with st.form("form_add_jra", clear_on_submit=True):
+                jc1, jc2, jc3 = st.columns(3)
+                with jc1:
+                    j_kode = st.text_input("Kode Klasifikasi JRA*:", placeholder="Misal: BA-REC-ENV-01")
+                    j_jenis = st.text_input("Jenis Rekaman / Arsip*:", placeholder="Misal: Laporan Pemantauan Kualitas Air & Emisi")
+                    j_kat = st.selectbox("Kategori Arsip:", ["Dinamis", "Arsip Vital"])
+                with jc2:
+                    j_owner = st.text_input("Owner / Unit Pengolah:", value="HSE / Env")
+                    j_akt = st.number_input("Retensi Aktif (Thn, 0 jika Permanen/Vital):", min_value=0, max_value=50, value=2)
+                    j_inakt = st.number_input("Retensi Inaktif (Thn):", min_value=0, max_value=50, value=8)
+                with jc3:
+                    j_nasib = st.selectbox("Nasib Akhir (JRA):", ["Musnah", "Dinilai Kembali", "Permanen"])
+                    j_hukum = st.text_input("Dasar Hukum / Standar:", value="KLHK / ISO 14001:2015 & UU 43/2009")
+                    j_bia = st.text_input("Target BIA (RPO / RTO):", value="RPO 24j / RTO 48j")
+                sub_jra_btn = st.form_submit_button("✅ Simpan Klasifikasi JRA Baru", use_container_width=True)
+                if sub_jra_btn:
+                    if active_role not in ("Document Controller (DC)", "Approver (Manajer / GM / KTT / Direksi)"):
+                        append_audit(active_user, active_role, "JRA_ADD_BLOCKED", j_kode or "(kosong)", "DENIED", f"Peran {active_role} tidak berwenang menambah aturan JRA")
+                        st.error("🚫 Hanya **Document Controller (DC)** atau **Approver/Legal** yang berwenang menambah aturan JRA!")
+                    elif not j_kode.strip() or not j_jenis.strip():
+                        st.warning("⚠️ Kode Klasifikasi dan Jenis Rekaman wajib diisi.")
+                    else:
+                        cur_jra = st.session_state.data["jra"]
+                        new_jno = int(pd.to_numeric(cur_jra["No"], errors="coerce").max() or 0) + 1
+                        new_jra_row = pd.DataFrame([{
+                            "No": new_jno,
+                            "Kode Klasifikasi": j_kode.strip().upper(),
+                            "Jenis Rekaman / Arsip": j_jenis.strip(),
+                            "Kategori Arsip": j_kat,
+                            "Owner": j_owner.strip(),
+                            "Retensi Aktif (Thn)": "Selama Berlaku" if j_kat == "Arsip Vital" and j_akt == 0 else int(j_akt),
+                            "Retensi Inaktif (Thn)": int(j_inakt),
+                            "Nasib Akhir (JRA)": j_nasib,
+                            "Dasar Hukum / Standar": j_hukum.strip(),
+                            "Status Legal Hold": "Clear",
+                            "Locator Fisik": f"GD-{j_owner.split('/')[0].strip().upper()}-R01",
+                            "Struktur EDMS Digital": f"/BA/{j_owner.split('/')[0].strip().upper()}/Records/{ref_date.year}",
+                            "Target BIA (RPO / RTO)": j_bia.strip(),
+                        }])
+                        st.session_state.data["jra"] = pd.concat([cur_jra, new_jra_row], ignore_index=True)
+                        append_audit(active_user, active_role, "JRA_ADD", j_kode.strip().upper(), "ALLOWED", f"Aturan JRA baru '{j_jenis.strip()}' ({j_nasib})")
+                        st.success(f"✅ Klasifikasi JRA **`{j_kode.strip().upper()}`** berhasil ditambahkan dan siap dipakai di form Capture Record!")
+                        st.rerun()
+
+        st.dataframe(
+            df_jra.style.map(style_hold, subset=["Status Legal Hold"]).map(style_vital, subset=["Kategori Arsip"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        st.markdown("---")
         st.markdown("##### ⚖️ Simulator Kontrol Legal Hold & Uji Pemusnahan (Praktik 8)")
         rec_labels = [f"{r['Kode Klasifikasi']} — {r['Jenis Rekaman / Arsip']}" for _, r in df_jra.iterrows()]
-        sel_rec_lbl = st.selectbox("Pilih Rekaman / Arsip:", rec_labels)
+        sel_rec_lbl = st.selectbox("Pilih Klasifikasi JRA untuk Uji Hold / Disposisi:", rec_labels)
         rec_idx = rec_labels.index(sel_rec_lbl)
         rec_row = df_jra.iloc[rec_idx]
 
-        hold_opts = ["Clear", "HOLD - Investigasi", "HOLD - Sengketa", "HOLD - Audit"]
-        cur_hold = rec_row["Status Legal Hold"] if rec_row["Status Legal Hold"] in hold_opts else "Clear"
-        new_hold = st.selectbox("Ubah Status Legal Hold:", hold_opts, index=hold_opts.index(cur_hold))
-
-        jb1, jb2 = st.columns(2)
-        with jb1:
+        cur_hold = rec_row["Status Legal Hold"] if rec_row["Status Legal Hold"] in HOLD_LIST else "Clear"
+        lh1, lh2, lh3 = st.columns([1.4, 1.0, 1.0])
+        with lh1:
+            new_hold = st.selectbox("Ubah Status Legal Hold:", HOLD_LIST, index=HOLD_LIST.index(cur_hold))
+        with lh2:
+            st.markdown("<br/>", unsafe_allow_html=True)
             if st.button("🔒 Simpan Status Legal Hold", use_container_width=True):
                 if active_role in ("Approver (Manajer / GM / KTT / Direksi)", "Document Controller (DC)", "MR / Lead Auditor Internal"):
                     st.session_state.data["jra"].at[rec_idx, "Status Legal Hold"] = new_hold
@@ -1018,12 +1548,12 @@ with tab4:
                 else:
                     append_audit(active_user, active_role, "LEGAL_HOLD_ATTEMPT", rec_row["Kode Klasifikasi"], "DENIED", f"Peran {active_role} tidak berwenang mengubah Legal Hold")
                     st.error("🚫 Hanya **Approver/Legal**, **DC**, atau **MR** yang berwenang mengubah status Legal Hold!")
-
-        with jb2:
-            if st.button("🔥 Uji Eksekusi Pemusnahan Arsip", use_container_width=True):
+        with lh3:
+            st.markdown("<br/>", unsafe_allow_html=True)
+            if st.button("🔥 Uji Eksekusi Pemusnahan", use_container_width=True):
                 if rec_row["Status Legal Hold"] != "Clear":
                     append_audit(active_user, active_role, "DISPOSAL_BLOCKED", rec_row["Kode Klasifikasi"], "DENIED", f"Diblokir otomatis: {rec_row['Status Legal Hold']} aktif!")
-                    st.error(f"🚫 PEMUSNAHAN DIBLOKIR OTOMATIS! `{rec_row['Kode Klasifikasi']}` berada dalam **{rec_row['Status Legal Hold']}**. Legal Hold mengesampingkan JRA!")
+                    st.error(f"🚫 PEMUSNAHAN DIBLOKIR OTOMATIS! `{rec_row['Kode Klasifikasi']}` dalam **{rec_row['Status Legal Hold']}**. Legal Hold mengesampingkan JRA!")
                 elif rec_row["Nasib Akhir (JRA)"] == "Permanen":
                     append_audit(active_user, active_role, "DISPOSAL_BLOCKED", rec_row["Kode Klasifikasi"], "DENIED", "Diblokir otomatis: Arsip Vital / Nasib Akhir Permanen (UU 43/2009)")
                     st.error(f"🚫 PEMUSNAHAN DIBLOKIR! `{rec_row['Kode Klasifikasi']}` adalah **Arsip Permanen / Vital** (wajib simpan / serah ANRI).")
@@ -1034,7 +1564,10 @@ with tab4:
                     append_audit(active_user, active_role, "DISPOSAL_PROPOSED", rec_row["Kode Klasifikasi"], "ALLOWED", "Lolos cek Legal Hold; masuk Daftar Usul Musnah + BA Pemusnahan")
                     st.success("✅ Lolos verifikasi *Legal Hold* & JRA! Siap diproses ke **Daftar Usul Musnah + Persetujuan Legal + Berita Acara Pemusnahan**.")
 
-    with j_right:
+    # --------------------------------------------------------------------------
+    # SUB-TAB 4C: AUTHORITY LIST & CROSS-REFERENCE
+    # --------------------------------------------------------------------------
+    with sub_auth:
         st.markdown("##### 📚 Pencarian Authority List & Cross-Reference (Praktik 5)")
         q_auth = st.text_input("Ketik nama alias/vendor/lokasi (mis. *Vendor Aruna*, *Kertapati*, *BSI*):")
         if q_auth:
@@ -1065,7 +1598,6 @@ with tab5:
         df_dcr = pd.DataFrame(st.session_state.dcr_list)
         st.dataframe(df_dcr, use_container_width=True, hide_index=True)
 
-        # Advance DCR Gate respecting RBAC!
         if len(st.session_state.dcr_list) > 0:
             sel_dcr_id = st.selectbox("Pilih DCR untuk Eksekusi Gate Berikutnya:", [d["DCR ID"] for d in st.session_state.dcr_list])
             dcr_obj = next(d for d in st.session_state.dcr_list if d["DCR ID"] == sel_dcr_id)
@@ -1145,7 +1677,7 @@ with tab5:
         st.dataframe(own_log, use_container_width=True, hide_index=True)
 
 # ==============================================================================
-# TAB 6: ROADMAP 30-60-90 HARI, KPI & EXPORT CENTER
+# TAB 6: ROADMAP 30-60-90 HARI, KPI & ROUND-TRIP EXPORT CENTER
 # ==============================================================================
 with tab6:
     st.subheader("🗺️ Roadmap Implementasi 30–60–90 Hari (Assess → Pilot → Scale)")
@@ -1188,22 +1720,31 @@ with tab6:
     )
 
     st.markdown("---")
-    st.subheader("📤 Export Center (Siap Audit & Tinjauan Manajemen)")
+    st.subheader("📤 Export Center (Round-Trip Excel & Audit Trail)")
+    st.info(
+        "💡 **Tip Penyimpanan Permanen:** File Excel hasil unduhan di bawah sudah mencakup seluruh **Dokumen Baru**, **Record Terbit Baru**, "
+        "**JRA**, & **Audit Trail**, serta **100% kompatibel** untuk diunggah kembali lewat Sidebar atau di-commit ke GitHub!"
+    )
     ex1, ex2 = st.columns(2)
     audit_df_all = pd.DataFrame(st.session_state.audit_log)
 
     with ex1:
         export_dict = {
+            "profil": profil,
             "ml": df_ml,
             "ext": df_ext,
             "jra": df_jra,
+            "rec": df_rec,
             "auth": df_auth,
+            "rbac": df_rbac,
+            "wf": df_wf,
+            "xref": df_xref,
             "road": edited_road,
             "kpi": df_kpi,
         }
         xlsx_bytes = build_export_excel(export_dict, audit_df_all)
         st.download_button(
-            label="📥 Unduh Snapshot Lengkap EDMS + Audit Trail (.xlsx)",
+            label="📥 Unduh Snapshot Lengkap EDMS (Dokumen + Record + Audit Trail) (.xlsx)",
             data=xlsx_bytes,
             file_name=f"Snapshot_EDMS_PTBA_{ref_date.strftime('%Y%m%d')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
